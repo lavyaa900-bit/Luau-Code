@@ -1,0 +1,392 @@
+local RunService        = game:GetService("RunService")
+local Players           = game:GetService("Players")
+local Debris            = game:GetService("Debris")
+local TweenService      = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Config = {
+    Projectile = {
+        Speed           = 85,
+        BaseGravity     = 55,
+        MaxLifetime     = 7,
+        Radius          = 0.32,
+        Color           = Color3.fromRGB(255, 130, 0),
+        TrailLifetime   = 0.14,
+        LightRange      = 14,
+        LightBrightness = 3.5,
+    },
+    Homing = {
+        TurnSpeed    = 22,
+        AcquireRange = 65,
+        LockAngle    = 80,
+    },
+    Explosion = {
+        Radius         = 14,
+        MaxDamage      = 90,
+        MinDamage      = 8,
+        KnockbackForce = 130,
+        KnockbackDur   = 0.18,
+        DebrisCount    = 10,
+        DebrisLifetime = 3.2,
+    },
+    Server = {
+        FireCooldown  = 0.32,
+        MaxOriginDist = 14,
+    },
+    Debug = false,
+}
+
+-- Remaps value from one range to another then clamps the result.
+local function mapRange(value, inMin, inMax, outMin, outMax)
+    local t = math.clamp((value - inMin) / (inMax - inMin), 0, 1)
+    return outMin + (outMax - outMin) * t
+end
+
+-- Returns a random unit vector inside a cone centred on `axis`.
+local function randomConeVector(axis, halfAngleDeg)
+    local angle  = math.rad(halfAngleDeg)
+    local phi    = math.acos(1 - math.random() * (1 - math.cos(angle)))
+    local theta  = math.random() * 2 * math.pi
+    local sinPhi = math.sin(phi)
+    local localV = Vector3.new(sinPhi * math.cos(theta), sinPhi * math.sin(theta), math.cos(phi))
+    return CFrame.new(Vector3.zero, axis):VectorToWorldSpace(localV)
+end
+
+-- Builds a Part from a property table to avoid repeated Instance.new boilerplate.
+local function makePart(props)
+    local p          = Instance.new("Part")
+    p.Anchored       = props.Anchored   ~= nil and props.Anchored   or true
+    p.CanCollide     = props.CanCollide ~= nil and props.CanCollide or false
+    p.CastShadow     = false
+    p.Size           = props.Size     or Vector3.one
+    p.Color          = props.Color    or Color3.new(1, 1, 1)
+    p.Material       = props.Material or Enum.Material.SmoothPlastic
+    p.Shape          = props.Shape    or Enum.PartType.Block
+    p.CFrame         = props.CFrame   or CFrame.identity
+    p.Name           = props.Name     or "Part"
+    p.Parent         = props.Parent   or workspace
+    return p
+end
+
+-- Returns the HumanoidRootPart and a living Humanoid, or nil/nil when absent.
+local function getCharacterParts(character)
+    if not character then return nil, nil end
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local hum  = character:FindFirstChildOfClass("Humanoid")
+    if root and hum and hum.Health > 0 then
+        return root, hum
+    end
+    return nil, nil
+end
+
+-- ── Projectile class ─────────────────────────────────────────
+local Projectile   = {}
+Projectile.__index = Projectile
+
+function Projectile.new(origin, direction, shooter, isHoming)
+    local self        = setmetatable({}, Projectile)
+    self.position     = origin
+    self.velocity     = direction.Unit * Config.Projectile.Speed
+    self.alive        = true
+    self.lifetime     = 0
+    self.shooter      = shooter
+    self.isHoming     = isHoming or false
+    self.homingTarget = nil
+
+    -- Exclude the shooter from raycasts so the projectile never self-hits.
+    self.rayParams = RaycastParams.new()
+    self.rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    self.rayParams.FilterDescendantsInstances = shooter and {shooter} or {}
+
+    local cfg  = Config.Projectile
+    self.part  = makePart({
+        Shape    = Enum.PartType.Ball,
+        Size     = Vector3.one * cfg.Radius * 2,
+        Color    = cfg.Color,
+        Material = Enum.Material.Neon,
+        CFrame   = CFrame.new(origin),
+        Name     = "Projectile",
+        Parent   = workspace,
+    })
+
+    -- Two attachments at opposing poles so the trail follows the travel axis.
+    local a0     = Instance.new("Attachment", self.part)
+    local a1     = Instance.new("Attachment", self.part)
+    a0.Position  = Vector3.new(0, 0,  cfg.Radius)
+    a1.Position  = Vector3.new(0, 0, -cfg.Radius)
+
+    local trail         = Instance.new("Trail", self.part)
+    trail.Attachment0   = a0
+    trail.Attachment1   = a1
+    trail.Lifetime      = cfg.TrailLifetime
+    trail.Color         = ColorSequence.new(cfg.Color, Color3.new(1, 1, 1))
+    trail.Transparency  = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0),
+        NumberSequenceKeypoint.new(1, 1),
+    })
+    trail.WidthScale = NumberSequence.new(1, 0)
+
+    local light       = Instance.new("PointLight", self.part)
+    light.Color       = cfg.Color
+    light.Brightness  = cfg.LightBrightness
+    light.Range       = cfg.LightRange
+
+    return self
+end
+
+-- Finds the nearest enemy inside the forward cone; returns their root or nil.
+function Projectile:acquireTarget()
+    local best     = nil
+    local bestDist = Config.Homing.AcquireRange
+    local cosLimit = math.cos(math.rad(Config.Homing.LockAngle))
+    local forward  = self.velocity.Unit
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        local root, _ = getCharacterParts(player.Character)
+        if not root then continue end
+        if player.Character == self.shooter then continue end
+
+        local toTarget = root.Position - self.position
+        local dist     = toTarget.Magnitude
+        if dist >= bestDist then continue end
+        if toTarget.Unit:Dot(forward) < cosLimit then continue end
+
+        best     = root
+        bestDist = dist
+    end
+    return best
+end
+
+-- Steps the projectile one frame using semi-implicit Euler integration.
+function Projectile:update(dt)
+    if not self.alive then return end
+
+    self.lifetime += dt
+    if self.lifetime >= Config.Projectile.MaxLifetime then
+        self:destroy()
+        return
+    end
+
+    if self.isHoming then
+        if not (self.homingTarget and self.homingTarget.Parent) then
+            self.homingTarget = self:acquireTarget()
+        end
+        if self.homingTarget then
+            local toTarget = (self.homingTarget.Position - self.position).Unit
+            -- Blend velocity direction toward target; clamp blend to avoid overshoot.
+            local blend    = math.min(1, Config.Homing.TurnSpeed * dt)
+            self.velocity  = self.velocity.Unit:Lerp(toTarget, blend).Unit * Config.Projectile.Speed
+        end
+    end
+
+    -- Apply gravity after homing so steering still works against the pull.
+    self.velocity -= Vector3.yAxis * (Config.Projectile.BaseGravity * dt)
+
+    -- Raycast the full displacement for this frame to prevent tunnelling.
+    local displacement = self.velocity * dt
+    local result       = workspace:Raycast(self.position, displacement, self.rayParams)
+    if result then
+        self:onHit(result)
+        return
+    end
+
+    self.position += displacement
+
+    -- CFrame.lookAt keeps the sphere oriented along its travel axis.
+    if self.velocity.Magnitude > 0.01 then
+        self.part.CFrame = CFrame.lookAt(self.position, self.position + self.velocity)
+    end
+end
+
+function Projectile:onHit(result)
+    self:spawnExplosionVFX(result.Position, result.Normal)
+    self:applyBlastForce(result.Position)
+    self:destroy()
+end
+
+-- Deals linear-falloff damage and applies a radial knockback impulse.
+function Projectile:applyBlastForce(epicentre)
+    local expCfg = Config.Explosion
+    for _, player in ipairs(Players:GetPlayers()) do
+        local root, hum = getCharacterParts(player.Character)
+        if not root then continue end
+        if player.Character == self.shooter then continue end
+
+        local dist = (root.Position - epicentre).Magnitude
+        if dist > expCfg.Radius then continue end
+
+        local damage = mapRange(dist, 0, expCfg.Radius, expCfg.MaxDamage, expCfg.MinDamage)
+        hum:TakeDamage(damage)
+
+        -- Slight upward bias (+0.4 Y) lifts characters off the ground naturally.
+        local impulseDir  = (root.Position - epicentre + Vector3.new(0, 0.4, 0)).Unit
+        local scaleFactor = 1 - (dist / expCfg.Radius)
+        local bv          = Instance.new("BodyVelocity")
+        bv.Velocity       = impulseDir * expCfg.KnockbackForce * scaleFactor
+        bv.MaxForce       = Vector3.one * 1e5
+        bv.P              = 1e4
+        bv.Parent         = root
+        Debris:AddItem(bv, expCfg.KnockbackDur)
+    end
+end
+
+-- Spawns a flash sphere, a surface-aligned shockwave ring, and debris shards.
+function Projectile:spawnExplosionVFX(pos, normal)
+    local expCfg  = Config.Explosion
+    local projCfg = Config.Projectile
+
+    local flash = makePart({
+        Shape    = Enum.PartType.Ball,
+        Size     = Vector3.one * 2,
+        Color    = Color3.fromRGB(255, 230, 80),
+        Material = Enum.Material.Neon,
+        CFrame   = CFrame.new(pos),
+        Name     = "ExplosionFlash",
+    })
+    TweenService:Create(flash, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size         = Vector3.one * expCfg.Radius * 0.9,
+        Color        = Color3.fromRGB(255, 70, 0),
+        Transparency = 1,
+    }):Play()
+    Debris:AddItem(flash, 0.30)
+
+    -- Rotating 90 degrees around X after lookAt lays the ring flat on the hit surface.
+    local ring = makePart({
+        Size     = Vector3.new(1, 0.25, 1),
+        Color    = Color3.fromRGB(255, 180, 40),
+        Material = Enum.Material.Neon,
+        CFrame   = CFrame.lookAt(pos, pos + normal) * CFrame.Angles(math.pi * 0.5, 0, 0),
+        Name     = "Shockwave",
+    })
+    TweenService:Create(ring, TweenInfo.new(0.45, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+        Size         = Vector3.new(expCfg.Radius * 2.2, 0.05, expCfg.Radius * 2.2),
+        Transparency = 1,
+    }):Play()
+    Debris:AddItem(ring, 0.48)
+
+    -- Shards scatter inside a wide cone aligned to the hit normal.
+    for _ = 1, expCfg.DebrisCount do
+        local dir   = randomConeVector(normal, 78)
+        local speed = math.random(12, 38)
+        local shard = makePart({
+            Anchored = false,
+            Size     = Vector3.one * (math.random(5, 12) * 0.07),
+            Color    = projCfg.Color,
+            Material = Enum.Material.SmoothPlastic,
+            CFrame   = CFrame.new(pos + dir * 0.4),
+            Name     = "Shard",
+        })
+        shard.Velocity    = dir * speed
+        shard.RotVelocity = Vector3.new(
+            math.random(-12, 12), math.random(-12, 12), math.random(-12, 12)
+        )
+        Debris:AddItem(shard, expCfg.DebrisLifetime)
+    end
+end
+
+function Projectile:destroy()
+    self.alive = false
+    if self.part and self.part.Parent then
+        self.part:Destroy()
+    end
+end
+
+-- ── ProjectileManager class ───────────────────────────────────
+local ProjectileManager   = {}
+ProjectileManager.__index = ProjectileManager
+
+function ProjectileManager.new()
+    local self       = setmetatable({}, ProjectileManager)
+    self._pool       = {}
+    self._connection = nil
+    return self
+end
+
+function ProjectileManager:spawn(projectile)
+    table.insert(self._pool, projectile)
+end
+
+-- One shared Heartbeat connection is cheaper than one connection per projectile.
+function ProjectileManager:startLoop()
+    self._connection = RunService.Heartbeat:Connect(function(dt)
+        -- Traverse backwards so removing the current index is safe mid-loop.
+        for i = #self._pool, 1, -1 do
+            local proj = self._pool[i]
+            proj:update(dt)
+            if not proj.alive then
+                table.remove(self._pool, i)
+            end
+        end
+    end)
+end
+
+function ProjectileManager:shutdown()
+    if self._connection then
+        self._connection:Disconnect()
+        self._connection = nil
+    end
+    for _, proj in ipairs(self._pool) do
+        proj:destroy()
+    end
+    self._pool = {}
+end
+
+function ProjectileManager:activeCount()
+    return #self._pool
+end
+
+-- ── RemoteEvent ───────────────────────────────────────────────
+local fireEvent = ReplicatedStorage:FindFirstChild("FireProjectile")
+if not fireEvent then
+    fireEvent        = Instance.new("RemoteEvent")
+    fireEvent.Name   = "FireProjectile"
+    fireEvent.Parent = ReplicatedStorage
+end
+
+local manager   = ProjectileManager.new()
+local lastFired = {}
+local serverCfg = Config.Server
+
+manager:startLoop()
+
+fireEvent.OnServerEvent:Connect(function(player, origin, direction, isHoming)
+    if typeof(origin)    ~= "Vector3" then return end
+    if typeof(direction) ~= "Vector3" then return end
+    if typeof(isHoming)  ~= "boolean" then isHoming = false end
+
+    -- Rate-limit: silently drop shots fired faster than the cooldown.
+    local now = tick()
+    if lastFired[player] and (now - lastFired[player]) < serverCfg.FireCooldown then return end
+    lastFired[player] = now
+
+    -- Reject origins too far from the server-side character position.
+    local character = player.Character
+    local root      = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    if (origin - root.Position).Magnitude > serverCfg.MaxOriginDist then return end
+
+    -- Re-normalise on the server so the client cannot inflate projectile speed.
+    local safeDir = direction.Unit
+    if safeDir ~= safeDir then return end -- NaN guard
+
+    local proj = Projectile.new(origin, safeDir, character, isHoming)
+    manager:spawn(proj)
+
+    if Config.Debug then
+        print(("[PS] player=%s homing=%s active=%d"):format(
+            player.Name, tostring(isHoming), manager:activeCount()))
+    end
+end)
+
+-- Clean up the cooldown table when a player leaves.
+Players.PlayerRemoving:Connect(function(player)
+    lastFired[player] = nil
+end)
+
+if Config.Debug then
+    task.spawn(function()
+        while task.wait(1) do
+            print(("[PS] Active projectiles: %d"):format(manager:activeCount()))
+        end
+    end)
+end
